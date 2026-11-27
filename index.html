@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://0.peerjs.com wss://0.peerjs.com">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23fff'/%3E%3Ccircle cx='32' cy='32' r='24' fill='%23d93a2b'/%3E%3Ccircle cx='32' cy='32' r='17' fill='%23fff'/%3E%3Ccircle cx='32' cy='32' r='10' fill='%23d93a2b'/%3E%3Ccircle cx='32' cy='32' r='4' fill='%23ffd23f'/%3E%3C/svg%3E">
 <title>まとあて360</title>
 <style>
@@ -18,6 +18,17 @@
   #hud { position: fixed; right: 12px; top: 12px; pointer-events: none; }
   #hud canvas { width: 150px; height: auto; }
   @media (max-width: 640px) { #hud { top: auto; bottom: 12px; } }
+  #phoneBtn { margin: 4px 0; font-size: 14px; font-weight: bold; padding: 7px 16px; border: 0; border-radius: 999px; background: rgba(255,255,255,.16); color: #fff; cursor: pointer; }
+  #phoneBox { margin-top: 8px; font-size: 13px; line-height: 1.6; }
+  #phoneBox[hidden] { display: none; }
+  #qr { width: 150px; background: #fff; border-radius: 8px; padding: 4px; margin: 6px 0; }
+  #qr svg { display: block; width: 100%; height: auto; }
+  .code { font-size: 18px; letter-spacing: .12em; color: #ffd23f; }
+  .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: rgba(255,255,255,.4); margin-right: 6px; }
+  .dot.on { background: #6dff8d; } .dot.wait { background: #ffd166; }
+  body.phoneMode canvas { cursor: crosshair; }
+  #ui.mini p, #ui.mini #vrBtn, #ui.mini #phoneBtn { display: none; }
+  #ui.mini { padding: 8px 12px; }
 </style>
 </head>
 <body>
@@ -27,6 +38,16 @@
   <button id="vrBtn" hidden>VRで遊ぶ</button>
   <p id="vrNote" class="small">VR対応を確認中…</p>
   <p class="small">PC：ドラッグで見回し、クリックで発射</p>
+  <button id="phoneBtn">スマホで見回す（PC＋スマホ）</button>
+  <div id="phoneBox" hidden>
+    <div><span class="dot" id="pdot"></span><span id="ptext">準備中…</span></div>
+    <div id="qrArea">
+      <p class="small">スマホのカメラでQRを読むか、<br>phone.html を開いてコードを入れてください。</p>
+      <div id="qr"></div>
+      <div id="codeLine"></div>
+    </div>
+    <p class="small">左手のスマホを縦に持ち、背面を向けた方向が視界になります。右手のマウスでクリックして撃ちます。ずれたら F キーで正面合わせ。</p>
+  </div>
 </div>
 <div id="hud"></div>
 <script type="module">
@@ -486,6 +507,7 @@ function onHit(t, ratio, point, ball) {
   burst(point, KINDS[t.kind].burst, t.kind === 'gold' ? 60 : 32);
   removeTarget(t);
   haptic(ball.owner, 0.8, 60);
+  if (t.kind !== 'start') phoneSend({ t: 'buzz', ms: t.kind === 'gold' ? 120 : 45 });
   if (t.kind === 'start') { startGame(); return; }
   if (state !== 'playing') return;
   let base = ratio < 0.2 ? 50 : ratio < 0.4 ? 30 : ratio < 0.6 ? 20 : ratio < 0.8 ? 10 : 5;
@@ -679,6 +701,7 @@ const cvs = renderer.domElement;
 function setMouse(e) { mouse.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); mouseIn = true; }
 cvs.addEventListener('pointerdown', e => {
   initAudio(); setMouse(e);
+  if (phoneActive()) { if (e.button === 0) fireDesk(); return; }   // スマホで見回し中は押した瞬間に撃つ
   drag = { x: e.clientX, y: e.clientY, yaw, pitch, moved: 0 };
   cvs.setPointerCapture(e.pointerId);
 });
@@ -713,6 +736,116 @@ function fireDesk() {
   spawnBall(pos, vel, null);
   sfx.fire();
 }
+// ---------- スマホで見回す（PeerJS） ----------
+// スマホから届くのは「端末→地球（東・北・上）」の回転。画面の座標へは x軸まわりに -90°（上→y、北→-z、東→x）。
+// 端末の -z（背面カメラ）が視界の向き。左右の傾き（ロール）は使わず、水平を保つ。
+const PEER_PREFIX = 'matoate-sumaho-';
+const CODE_KEY = 'matoate.code.v1';
+const qEarthToView = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -Math.PI / 2);
+const qPhone = new THREE.Quaternion();
+const phoneFwd = new THREE.Vector3(0, 0, -1), phoneFwdSmooth = new THREE.Vector3(0, 0, -1);
+let yawOffset = 0, needCenter = true, hasPhoneData = false, lastPhoneData = 0;
+let peer = null, conn = null, peerStarted = false;
+const phoneActive = () => !!(conn && conn.open && hasPhoneData);
+function phoneSend(o) { if (conn && conn.open) { try { conn.send(o); } catch (e) { /* 送れなくても続ける */ } } }
+function onPhoneQuat(q) {
+  qPhone.set(q[0], q[1], q[2], q[3]).premultiply(qEarthToView);
+  phoneFwd.set(0, 0, -1).applyQuaternion(qPhone);
+  if (needCenter) { centerPhone(); needCenter = false; phoneFwdSmooth.copy(phoneFwd); }
+  hasPhoneData = true; lastPhoneData = performance.now();
+  document.body.classList.add('phoneMode');
+}
+// 今スマホが向いている水平方向を、START の的がある正面（-z）にそろえる
+function centerPhone() {
+  yawOffset = -Math.atan2(-phoneFwd.x, -phoneFwd.z);
+  toast('正面を合わせました');
+}
+function applyPhoneCam() {
+  phoneFwdSmooth.lerp(phoneFwd, 0.6).normalize();
+  const f = phoneFwdSmooth;
+  yaw = Math.atan2(-f.x, -f.z) + yawOffset;
+  pitch = Math.asin(Math.max(-1, Math.min(1, f.y)));
+  applyDeskCam();
+}
+addEventListener('keydown', e => { if ((e.key === 'f' || e.key === 'F') && hasPhoneData) centerPhone(); });
+
+const ID_CHARS = 'abcdefghjkmnpqrstuvwxyz23456789';
+const newCode = () => Array.from({ length: 6 }, () => ID_CHARS[Math.floor(Math.random() * ID_CHARS.length)]).join('');
+let code = '';
+try { code = localStorage.getItem(CODE_KEY) || ''; } catch (e) { /* 保存できない環境 */ }
+if (!/^[a-z0-9]{6}$/.test(code)) code = newCode();
+let idRetries = 0;
+function setConn(state, text) { document.getElementById('pdot').className = 'dot' + (state ? ' ' + state : ''); document.getElementById('ptext').textContent = text; }
+function loadScript(src) {
+  return new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+}
+function drawQR() {
+  const url = new URL('phone.html#' + code, location.href).href;
+  const qr = window.qrcode(0, 'M'); qr.addData(url); qr.make();
+  document.getElementById('qr').innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
+  document.getElementById('codeLine').innerHTML = `接続コード <b class="code">${code}</b>`;
+}
+function startPeer() {
+  setConn('wait', '接続の準備中…');
+  peer = new window.Peer(PEER_PREFIX + code, { debug: 0 });
+  peer.on('open', () => { try { localStorage.setItem(CODE_KEY, code); } catch (e) { /* 保存できない環境 */ } idRetries = 0; drawQR(); if (!conn) setConn('wait', 'スマホ未接続'); });
+  peer.on('connection', c => {
+    c.on('open', () => {
+      if (conn && conn !== c) conn.close();
+      conn = c; needCenter = true; setConn('on', 'スマホ接続中');
+      document.getElementById('qrArea').hidden = true;
+      document.getElementById('ui').classList.add('mini');
+      toast('スマホがつながりました');
+    });
+    c.on('data', d => {
+      if (!d || typeof d !== 'object') return;
+      if (d.t === 'q' && Array.isArray(d.q) && d.q.length === 4 && d.q.every(Number.isFinite)) onPhoneQuat(d.q);
+      else if (d.t === 'center' && hasPhoneData) centerPhone();
+    });
+    c.on('close', () => {
+      if (conn !== c) return;
+      conn = null; hasPhoneData = false; setConn('wait', 'スマホ未接続');
+      document.getElementById('qrArea').hidden = false;
+      document.getElementById('ui').classList.remove('mini');
+      document.body.classList.remove('phoneMode');
+      toast('スマホとの接続が切れました');
+    });
+    c.on('error', () => {});
+  });
+  peer.on('disconnected', () => setTimeout(() => { if (peer && !peer.destroyed && peer.disconnected) peer.reconnect(); }, 1500));
+  peer.on('error', e => {
+    if (e.type === 'unavailable-id') { peer.destroy(); if (++idRetries > 3) { code = newCode(); idRetries = 0; } setTimeout(startPeer, 2000); }
+    else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) {
+      setConn('', '接続サーバーに届きません（再試行中）');
+      setTimeout(() => { if (peer.destroyed) startPeer(); else if (peer.disconnected) peer.reconnect(); }, 4000);
+    }
+  });
+}
+document.getElementById('phoneBtn').addEventListener('click', async () => {
+  initAudio();
+  const box = document.getElementById('phoneBox');
+  box.hidden = false;
+  if (peerStarted) return;
+  peerStarted = true;
+  setConn('wait', '読み込み中…');
+  try {
+    await loadScript('https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js');
+    await loadScript('https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js');
+    startPeer();
+  } catch (e) { peerStarted = false; setConn('', '部品を読み込めませんでした（ネット接続を確認）'); }
+});
+// 接続中の説明を開き直す
+document.getElementById('ui').addEventListener('click', e => {
+  const ui = document.getElementById('ui');
+  if (ui.classList.contains('mini') && e.target.closest('h1')) ui.classList.remove('mini');
+});
+
+const toastEl = document.createElement('div');
+toastEl.style.cssText = 'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);background:rgba(20,32,52,.9);color:#fff;padding:8px 16px;border-radius:999px;font-size:14px;opacity:0;transition:opacity .3s;pointer-events:none';
+document.body.appendChild(toastEl);
+let toastT = 0;
+function toast(t) { toastEl.textContent = t; toastEl.style.opacity = '1'; clearTimeout(toastT); toastT = setTimeout(() => { toastEl.style.opacity = '0'; }, 1800); }
+
 addEventListener('resize', () => {
   if (renderer.xr.isPresenting) return;
   camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
@@ -762,6 +895,7 @@ renderer.setAnimationLoop(() => {
     if (vr && c.userData.src) { muzzleOf(c, arcPos, arcVel); setArc(c.userData.arc, arcPos, arcVel); }
     else c.userData.arc.visible = false;
   }
+  if (!vr && phoneActive()) applyPhoneCam();
   if (!vr && mouseIn && !drag) { deskMuzzle(arcPos, arcVel); setArc(deskArc, arcPos, arcVel); }
   else deskArc.visible = false;
   document.getElementById('hud').style.display = vr ? 'none' : '';
@@ -782,7 +916,7 @@ renderer.setAnimationLoop(() => {
 });
 
 // 確認用
-window.__game = { get state() { return state; }, get score() { return score; }, get targets() { return targets.length; }, startGame, endGame };
+window.__game = { get state() { return state; }, get score() { return score; }, get targets() { return targets.length; }, startGame, endGame, onPhoneQuat, applyPhoneCam,get yaw() { return yaw; }, get pitch() { return pitch; } };
 </script>
 </body>
 </html>

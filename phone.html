@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="robots" content="noindex, nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://unpkg.com; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://0.peerjs.com wss://0.peerjs.com">
+<meta name="theme-color" content="#14203a">
+<title>まとあて360 — スマホ側</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23fff'/%3E%3Ccircle cx='32' cy='32' r='24' fill='%23d93a2b'/%3E%3Ccircle cx='32' cy='32' r='17' fill='%23fff'/%3E%3Ccircle cx='32' cy='32' r='10' fill='%23d93a2b'/%3E%3Ccircle cx='32' cy='32' r='4' fill='%23ffd23f'/%3E%3C/svg%3E">
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; touch-action: none; }
+  body {
+    font-family: system-ui, sans-serif; color: #fff; background: #14203a;
+    display: flex; flex-direction: column; align-items: center; justify-content: space-between;
+    padding: 18px 18px calc(22px + env(safe-area-inset-bottom)); min-height: 100%; user-select: none; -webkit-user-select: none;
+  }
+  [hidden] { display: none !important; }
+  header { width: 100%; display: flex; justify-content: space-between; align-items: center; font-weight: 700; }
+  .status { display: flex; gap: 7px; align-items: center; font-size: 14px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: rgba(255,255,255,.4); }
+  .dot.on { background: #6dff8d; box-shadow: 0 0 0 3px rgba(109,255,141,.35); }
+  .dot.wait { background: #ffd166; }
+  .mid { text-align: center; }
+  .eye { font-size: 64px; line-height: 1; }
+  .help { font-size: 15px; line-height: 1.8; opacity: .9; margin-top: 16px; }
+  .vals { margin-top: 12px; font-size: 13px; opacity: .6; font-variant-numeric: tabular-nums; }
+  .warn { color: #ffe08a; font-size: 13px; margin-top: 10px; }
+  button { font: inherit; font-size: 19px; font-weight: 700; border: 0; border-radius: 16px; padding: 16px; width: 100%; max-width: 420px; color: #222; background: #ffd23f; }
+  button.ghost { background: rgba(255,255,255,.14); color: #fff; font-size: 15px; padding: 10px 22px; width: auto; border-radius: 999px; }
+  #flash { position: fixed; inset: 0; background: #ffd23f; opacity: 0; pointer-events: none; transition: opacity .25s; }
+  .cover { position: fixed; inset: 0; background: #14203a; display: flex; flex-direction: column; justify-content: center; align-items: center; gap: 16px; padding: 24px; text-align: center; z-index: 5; touch-action: auto; }
+  .cover h1 { margin: 0; font-size: 26px; }
+  .cover p { margin: 0; opacity: .85; line-height: 1.7; }
+  .cover input { font: inherit; font-size: 24px; letter-spacing: .2em; text-align: center; width: 220px; padding: 10px; border-radius: 12px; border: 0; }
+</style>
+</head>
+<body>
+<div class="cover" id="codeCover" hidden>
+  <h1>まとあて360</h1>
+  <p>PCの画面に出ている<br>接続コード（6文字）を入れてください</p>
+  <input id="codeInput" maxlength="6" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <button id="codeBtn">つなぐ</button>
+</div>
+<div class="cover" id="startCover" hidden>
+  <h1>まとあて360</h1>
+  <p>スマホを縦に持って、背面のカメラを<br>見たい方向へ向けてください</p>
+  <button id="tapStart">タップして開始</button>
+  <p style="font-size:13px" id="startStatus">PCに接続中…</p>
+</div>
+
+<header>
+  <span>まとあて360</span>
+  <span class="status"><span class="dot" id="dot"></span><span id="statusText">接続中…</span></span>
+</header>
+<div class="mid">
+  <div class="eye">👁</div>
+  <div class="help">縦に持って、背面のカメラを向けた方向が<br>PCの画面の視界になります<br>撃つのはPCのマウスで</div>
+  <div class="vals" id="vals"></div>
+  <div class="warn" id="warn" hidden>向きのセンサーの値が届いていません</div>
+</div>
+<button class="ghost" id="centerBtn">いまの向きを正面にする</button>
+<div id="flash"></div>
+
+<script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const PEER_PREFIX = 'matoate-sumaho-';
+const $ = id => document.getElementById(id);
+let code = (location.hash || '').replace('#', '').trim().toLowerCase();
+let peer = null, conn = null, connecting = false, retryT = 0;
+let ori = null, sensorSeen = false;
+
+function setStatus(state, text) {
+  $('dot').className = 'dot' + (state ? ' ' + state : '');
+  $('statusText').textContent = text; $('startStatus').textContent = text;
+}
+function startPeer() {
+  setStatus('wait', '接続中…');
+  peer = new Peer({ debug: 0 });
+  peer.on('open', connect);
+  peer.on('error', e => {
+    connecting = false;
+    if (e.type === 'peer-unavailable') { setStatus('', 'PCが見つかりません（再試行中）'); scheduleRetry(3000); }
+    else if (['network', 'server-error', 'socket-error', 'socket-closed'].includes(e.type)) { setStatus('', '接続サーバーに届きません'); scheduleRetry(4000); }
+  });
+  peer.on('disconnected', () => setTimeout(() => { if (peer && !peer.destroyed && peer.disconnected) peer.reconnect(); }, 1500));
+}
+function scheduleRetry(ms) { clearTimeout(retryT); retryT = setTimeout(connect, ms); }
+function connect() {
+  if (!peer || peer.disconnected || connecting || (conn && conn.open)) return;
+  connecting = true;
+  const c = peer.connect(PEER_PREFIX + code, { serialization: 'json' });
+  const to = setTimeout(() => { if (!c.open) { try { c.close(); } catch {} connecting = false; scheduleRetry(1000); } }, 8000);
+  c.on('open', () => { clearTimeout(to); connecting = false; conn = c; setStatus('on', 'PCとつながりました'); });
+  // PCから: 的に当たったら短く震える
+  c.on('data', d => {
+    if (d && d.t === 'buzz') {
+      if (navigator.vibrate) { try { navigator.vibrate(Math.min(200, d.ms | 0)); } catch {} }
+      $('flash').style.transition = 'none'; $('flash').style.opacity = '0.5';
+      requestAnimationFrame(() => { $('flash').style.transition = 'opacity .25s'; $('flash').style.opacity = '0'; });
+    }
+  });
+  c.on('close', () => { if (conn === c) { conn = null; setStatus('wait', '切れました（再接続中）'); scheduleRetry(1500); } });
+  c.on('error', () => {});
+}
+function send(o) { if (conn && conn.open) { try { conn.send(o); } catch {} } }
+
+// deviceorientation の α・β・γ（Z→X→Y の順の回転）を、端末→地球の四元数にする
+function toQuat(a, b, g) {
+  const d = Math.PI / 180, x = b * d / 2, y = g * d / 2, z = a * d / 2;
+  const cX = Math.cos(x), cY = Math.cos(y), cZ = Math.cos(z), sX = Math.sin(x), sY = Math.sin(y), sZ = Math.sin(z);
+  return [
+    sX * cY * cZ - cX * sY * sZ,
+    cX * sY * cZ + sX * cY * sZ,
+    cX * cY * sZ + sX * sY * cZ,
+    cX * cY * cZ - sX * sY * sZ,
+  ];
+}
+addEventListener('deviceorientation', e => {
+  if (e.alpha == null || e.beta == null || e.gamma == null) return;
+  sensorSeen = true; $('warn').hidden = true;
+  ori = { a: e.alpha, b: e.beta, g: e.gamma };
+});
+
+let lastSend = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  if (!ori) return;
+  $('vals').textContent = `α ${ori.a.toFixed(0)}°　β ${ori.b.toFixed(0)}°　γ ${ori.g.toFixed(0)}°`;
+  if (conn && conn.open && now - lastSend > 15) {
+    send({ t: 'q', q: toQuat(ori.a, ori.b, ori.g).map(v => +v.toFixed(4)) });
+    lastSend = now;
+  }
+}
+
+$('centerBtn').onclick = () => send({ t: 'center' });
+
+let wakeLock = null;
+async function keepAwake() { try { if ('wakeLock' in navigator && document.visibilityState === 'visible') wakeLock = await navigator.wakeLock.request('screen'); } catch {} }
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') keepAwake(); });
+
+$('tapStart').onclick = async () => {
+  $('startCover').hidden = true; keepAwake();
+  try { await document.documentElement.requestFullscreen(); await screen.orientation.lock('portrait'); } catch {}
+  setTimeout(() => { if (!sensorSeen) $('warn').hidden = false; }, 1500);
+};
+
+function begin() { $('codeCover').hidden = true; $('startCover').hidden = false; startPeer(); requestAnimationFrame(loop); }
+$('codeBtn').onclick = () => {
+  const v = $('codeInput').value.trim().toLowerCase();
+  if (v.length !== 6) return;
+  code = v; history.replaceState(null, '', '#' + code); begin();
+};
+$('codeInput').addEventListener('keydown', e => { if (e.key === 'Enter') $('codeBtn').click(); });
+if (/^[a-z0-9]{6}$/.test(code)) begin(); else $('codeCover').hidden = false;
+</script>
+</body>
+</html>
