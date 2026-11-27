@@ -1,0 +1,788 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%23fff'/%3E%3Ccircle cx='32' cy='32' r='24' fill='%23d93a2b'/%3E%3Ccircle cx='32' cy='32' r='17' fill='%23fff'/%3E%3Ccircle cx='32' cy='32' r='10' fill='%23d93a2b'/%3E%3Ccircle cx='32' cy='32' r='4' fill='%23ffd23f'/%3E%3C/svg%3E">
+<title>まとあて360</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #cfe6f2; font-family: system-ui, sans-serif; }
+  canvas { display: block; touch-action: none; }
+  #ui { position: fixed; left: 12px; top: 12px; max-width: min(340px, calc(100vw - 24px)); background: rgba(20, 32, 52, .86); color: #fff; border-radius: 12px; padding: 14px 16px; box-sizing: border-box; }
+  #ui h1 { margin: 0 0 6px; font-size: 20px; }
+  #ui p { margin: 6px 0; font-size: 14px; line-height: 1.5; }
+  #ui .small { font-size: 12px; color: #b8cbe0; }
+  #vrBtn { margin: 8px 0 4px; font-size: 17px; font-weight: bold; padding: 10px 22px; border: 0; border-radius: 999px; background: #ffd23f; color: #222; cursor: pointer; }
+  #hud { position: fixed; right: 12px; top: 12px; pointer-events: none; }
+  #hud canvas { width: 150px; height: auto; }
+  @media (max-width: 640px) { #hud { top: auto; bottom: 12px; } }
+</style>
+</head>
+<body>
+<div id="ui">
+  <h1>まとあて360</h1>
+  <p>まわり360°に的が出てきます。トリガーで球を撃って、60秒でたくさん当てよう。</p>
+  <button id="vrBtn" hidden>VRで遊ぶ</button>
+  <p id="vrNote" class="small">VR対応を確認中…</p>
+  <p class="small">PC：ドラッグで見回し、クリックで発射</p>
+</div>
+<div id="hud"></div>
+<script type="module">
+import * as THREE from './vendor/three.module.js';
+
+// ---------- 設定 ----------
+const GAME_TIME = 60;
+const BALL_SPEED = 20;
+const GRAVITY = 6;          // 軽い球（実際の重力より弱め）
+const BALL_R = 0.06;
+const BEST_KEY = 'matoate.v1';
+
+// ---------- 基本 ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.xr.enabled = true;
+renderer.xr.setReferenceSpaceType('local-floor');
+if (renderer.xr.setFoveation) renderer.xr.setFoveation(0.5);
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+const HORIZON = 0xd6e9f2;
+scene.fog = new THREE.Fog(HORIZON, 40, 170);
+const camera = new THREE.PerspectiveCamera(70, innerWidth / innerHeight, 0.05, 400);
+camera.position.set(0, 1.6, 0);
+scene.add(camera);
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0x5a7a45, 0.85));
+const sun = new THREE.DirectionalLight(0xffffff, 0.65);
+sun.position.set(5, 10, 3);
+scene.add(sun);
+
+// 空
+{
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: { top: { value: new THREE.Color(0x3f86d4) }, bottom: { value: new THREE.Color(HORIZON) } },
+    vertexShader: 'varying vec3 vP; void main(){ vP = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform vec3 top; uniform vec3 bottom; varying vec3 vP; void main(){ float h = max(vP.y, 0.0); gl_FragColor = vec4(mix(bottom, top, pow(h, 0.55)), 1.0); }'
+  });
+  const sky = new THREE.Mesh(new THREE.SphereGeometry(300, 32, 16), mat);
+  sky.renderOrder = -1;
+  scene.add(sky);
+}
+
+// 地面
+{
+  const c = document.createElement('canvas'); c.width = c.height = 128;
+  const g = c.getContext('2d');
+  g.fillStyle = '#6fa64f'; g.fillRect(0, 0, 128, 128);
+  for (let i = 0; i < 900; i++) {
+    const l = 30 + Math.random() * 18;
+    g.fillStyle = `hsl(${95 + Math.random() * 20},40%,${l}%)`;
+    g.fillRect(Math.random() * 128, Math.random() * 128, 2, 2);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(120, 120);
+  const ground = new THREE.Mesh(new THREE.CircleGeometry(250, 64), new THREE.MeshLambertMaterial({ map: tex }));
+  ground.rotation.x = -Math.PI / 2;
+  scene.add(ground);
+
+  // 立ち位置の台と距離の目安の輪
+  const pad = new THREE.Mesh(new THREE.CylinderGeometry(0.9, 1.0, 0.04, 40), new THREE.MeshLambertMaterial({ color: 0xd8d0bd }));
+  pad.position.y = 0.02;
+  scene.add(pad);
+  const ringMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.28, depthWrite: false });
+  for (const r of [5, 10, 15]) {
+    const ring = new THREE.Mesh(new THREE.RingGeometry(r - 0.05, r + 0.05, 96), ringMat);
+    ring.rotation.x = -Math.PI / 2; ring.position.y = 0.01;
+    scene.add(ring);
+  }
+}
+
+// 木と山（遠景）
+{
+  const N = 60;
+  const leaves = new THREE.InstancedMesh(new THREE.ConeGeometry(1.3, 3.6, 7), new THREE.MeshLambertMaterial({ color: 0x3f7a3a }), N);
+  const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.18, 0.25, 1.2, 6), new THREE.MeshLambertMaterial({ color: 0x6b4a2f }), N);
+  const m = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3();
+  for (let i = 0; i < N; i++) {
+    const a = Math.random() * Math.PI * 2, r = 26 + Math.random() * 40, k = 0.7 + Math.random() * 0.8;
+    s.set(k, k, k);
+    p.set(Math.sin(a) * r, 0.6 * k, -Math.cos(a) * r); m.compose(p, q, s); trunks.setMatrixAt(i, m);
+    p.y = (1.2 + 1.8) * k; m.compose(p, q, s); leaves.setMatrixAt(i, m);
+  }
+  scene.add(leaves, trunks);
+  const mt = new THREE.MeshLambertMaterial({ color: 0x7d97a8 });
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2 + Math.random() * 0.4, r = 130 + Math.random() * 30;
+    const h = 25 + Math.random() * 30;
+    const mesh = new THREE.Mesh(new THREE.ConeGeometry(30 + Math.random() * 20, h, 6), mt);
+    mesh.position.set(Math.sin(a) * r, h / 2 - 2, -Math.cos(a) * r);
+    scene.add(mesh);
+  }
+}
+
+// ---------- 小道具 ----------
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y); g.arcTo(x + w, y, x + w, y + h, r); g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r); g.arcTo(x, y, x + w, y, r); g.closePath();
+}
+const FONT = 'system-ui, "Noto Sans JP", sans-serif';
+const tmpV = new THREE.Vector3(), tmpV2 = new THREE.Vector3(), tmpQ = new THREE.Quaternion();
+
+function headPose() {
+  const cam = renderer.xr.isPresenting ? renderer.xr.getCamera() : camera;
+  const pos = new THREE.Vector3().setFromMatrixPosition(cam.matrixWorld);
+  const fwd = new THREE.Vector3(0, 0, -1).transformDirection(cam.matrixWorld);
+  const up = new THREE.Vector3(0, 1, 0).transformDirection(cam.matrixWorld);
+  return { pos, fwd, up, yaw: Math.atan2(fwd.x, -fwd.z) };
+}
+
+// ---------- 音 ----------
+let actx = null, master = null;
+function initAudio() {
+  if (actx) { if (actx.state === 'suspended') actx.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  actx = new AC();
+  master = actx.createGain(); master.gain.value = 0.6; master.connect(actx.destination);
+}
+function tone({ freq = 440, type = 'sine', dur = 0.2, vol = 0.3, slide = null, at = 0, dest = null }) {
+  if (!actx) return;
+  const t = actx.currentTime + at;
+  const o = actx.createOscillator(); o.type = type;
+  o.frequency.setValueAtTime(freq, t);
+  if (slide) o.frequency.exponentialRampToValueAtTime(slide, t + dur);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(dest || master);
+  o.start(t); o.stop(t + dur + 0.05);
+}
+const sfx = {
+  fire() { tone({ freq: 520, slide: 170, dur: 0.09, type: 'triangle', vol: 0.22 }); },
+  hit(base) {
+    const f = base >= 50 ? 1046 : base >= 30 ? 880 : base >= 20 ? 784 : 659;
+    tone({ freq: 180, slide: 90, dur: 0.08, type: 'square', vol: 0.12 });
+    tone({ freq: f, dur: 0.35, type: 'triangle', vol: 0.3 });
+    if (base >= 50) tone({ freq: f * 1.5, dur: 0.4, type: 'triangle', vol: 0.25, at: 0.08 });
+    if (base >= 100) tone({ freq: f * 2, dur: 0.5, type: 'triangle', vol: 0.22, at: 0.16 });
+  },
+  start() { [523, 659, 784, 1046].forEach((f, i) => tone({ freq: f, dur: 0.18, type: 'square', vol: 0.12, at: i * 0.09 })); },
+  end() { tone({ freq: 392, dur: 0.5, type: 'square', vol: 0.15 }); tone({ freq: 262, dur: 0.7, type: 'square', vol: 0.15, at: 0.25 }); },
+  tick() { tone({ freq: 1200, dur: 0.06, type: 'square', vol: 0.08 }); },
+  bonus() { tone({ freq: 1318, dur: 0.15, type: 'sine', vol: 0.25 }); tone({ freq: 1760, dur: 0.3, type: 'sine', vol: 0.25, at: 0.1 }); },
+  ping(pos, freq) {
+    if (!actx) return;
+    const p = actx.createPanner();
+    p.panningModel = 'HRTF'; p.distanceModel = 'inverse'; p.refDistance = 4; p.rolloffFactor = 0.6;
+    if (p.positionX) { p.positionX.value = pos.x; p.positionY.value = pos.y; p.positionZ.value = pos.z; }
+    else p.setPosition(pos.x, pos.y, pos.z);
+    p.connect(master);
+    tone({ freq, dur: 0.25, type: 'sine', vol: 0.5, dest: p });
+    tone({ freq: freq * 1.5, dur: 0.25, type: 'sine', vol: 0.3, at: 0.07, dest: p });
+  }
+};
+function updateListener(h) {
+  if (!actx) return;
+  const l = actx.listener;
+  if (l.positionX) {
+    l.positionX.value = h.pos.x; l.positionY.value = h.pos.y; l.positionZ.value = h.pos.z;
+    l.forwardX.value = h.fwd.x; l.forwardY.value = h.fwd.y; l.forwardZ.value = h.fwd.z;
+    l.upX.value = h.up.x; l.upY.value = h.up.y; l.upZ.value = h.up.z;
+  } else {
+    l.setPosition(h.pos.x, h.pos.y, h.pos.z);
+    l.setOrientation(h.fwd.x, h.fwd.y, h.fwd.z, h.up.x, h.up.y, h.up.z);
+  }
+}
+function haptic(src, v, ms) {
+  try {
+    const h = src && src.gamepad && src.gamepad.hapticActuators && src.gamepad.hapticActuators[0];
+    if (h && h.pulse) h.pulse(v, ms);
+  } catch (e) { /* 振動に未対応 */ }
+}
+
+// ---------- 的 ----------
+const KINDS = {
+  normal: { rings: ['#ffffff', '#d93a2b', '#ffffff', '#d93a2b', '#ffd23f'], burst: [0xffffff, 0xd93a2b, 0xffd23f] },
+  gold:   { rings: ['#fff6c2', '#f2b400', '#fff6c2', '#f2b400', '#ff6a00'], burst: [0xffe066, 0xf2b400, 0xff6a00] },
+  time:   { rings: ['#ffffff', '#2b7bd9', '#ffffff', '#2b7bd9', '#9fe0ff'], burst: [0xffffff, 0x2b7bd9, 0x9fe0ff], label: '+3秒' },
+  start:  { rings: ['#ffffff', '#3aa655', '#ffffff', '#3aa655', '#ffd23f'], burst: [0xffffff, 0x3aa655, 0xffd23f], label: 'START' },
+};
+for (const k in KINDS) {
+  const c = document.createElement('canvas'); c.width = c.height = 256;
+  const g = c.getContext('2d');
+  KINDS[k].rings.forEach((col, i) => {
+    g.beginPath(); g.arc(128, 128, 128 * (1 - i * 0.2) - 1, 0, Math.PI * 2);
+    g.fillStyle = col; g.fill();
+    g.lineWidth = 2; g.strokeStyle = 'rgba(0,0,0,.35)'; g.stroke();
+  });
+  if (KINDS[k].label) {
+    const label = KINDS[k].label;
+    g.font = `900 ${label.length > 3 ? 58 : 66}px ${FONT}`;
+    g.textAlign = 'center'; g.textBaseline = 'middle';
+    g.lineWidth = 12; g.strokeStyle = 'rgba(0,0,0,.75)'; g.strokeText(label, 128, 132);
+    g.fillStyle = '#fff'; g.fillText(label, 128, 132);
+  }
+  KINDS[k].faceMat = new THREE.MeshLambertMaterial({ map: new THREE.CanvasTexture(c) });
+}
+const faceGeo = new THREE.CircleGeometry(1, 40);
+const bodyGeo = new THREE.CylinderGeometry(1, 1, 0.08, 32); bodyGeo.rotateX(Math.PI / 2);
+const bodyMat = new THREE.MeshLambertMaterial({ color: 0x8a6440 });
+
+const targets = [];
+function makeTarget(kind, opt) {
+  const group = new THREE.Group();
+  const body = new THREE.Mesh(bodyGeo, bodyMat);
+  const face = new THREE.Mesh(faceGeo, KINDS[kind].faceMat); face.position.z = 0.041;
+  group.add(body, face);
+  const t = Object.assign({ kind, group, R: 0.55, theta: 0, d: 8, baseY: 1.6, omega: 0, bobA: 0, bobF: 1, age: 0, life: Infinity, dying: false, scale: 0.001 }, opt);
+  placeTarget(t);
+  group.scale.setScalar(0.001);
+  scene.add(group);
+  targets.push(t);
+  return t;
+}
+function placeTarget(t) {
+  const y = t.baseY + t.bobA * Math.sin(t.age * t.bobF);
+  t.group.position.set(Math.sin(t.theta) * t.d, y, -Math.cos(t.theta) * t.d);
+  t.group.lookAt(0, 1.5, 0);
+}
+function removeTarget(t) {
+  scene.remove(t.group);
+  const i = targets.indexOf(t); if (i >= 0) targets.splice(i, 1);
+}
+function updateTargets(dt) {
+  for (let i = targets.length - 1; i >= 0; i--) {
+    const t = targets[i];
+    t.age += dt;
+    t.theta += t.omega * dt;
+    placeTarget(t);
+    let s = Math.min(1, t.age / 0.25);
+    s = 1 - Math.pow(1 - s, 3);
+    if (t.age > t.life - 0.8) { t.dying = true; s *= Math.max(0, (t.life - t.age) / 0.8); }
+    t.scale = t.R * s;
+    t.group.scale.setScalar(Math.max(0.001, t.scale));
+    if (t.age >= t.life) removeTarget(t);
+  }
+}
+
+// ---------- 球 ----------
+const ballGeo = new THREE.SphereGeometry(BALL_R, 12, 8);
+const ballMat = new THREE.MeshLambertMaterial({ color: 0xfff066, emissive: 0x665500 });
+const balls = [];
+for (let i = 0; i < 40; i++) {
+  const mesh = new THREE.Mesh(ballGeo, ballMat); mesh.visible = false; scene.add(mesh);
+  balls.push({ mesh, v: new THREE.Vector3(), age: 0, active: false, hit: false, missed: false, owner: null });
+}
+let ballHead = 0;
+function spawnBall(pos, vel, owner) {
+  const b = balls[ballHead]; ballHead = (ballHead + 1) % balls.length;
+  b.mesh.position.copy(pos); b.v.copy(vel); b.age = 0; b.active = true; b.hit = false; b.missed = false; b.owner = owner;
+  b.mesh.visible = true;
+}
+const p0 = new THREE.Vector3(), nrm = new THREE.Vector3(), hitP = new THREE.Vector3();
+function updateBalls(dt) {
+  for (const b of balls) {
+    if (!b.active) continue;
+    const pos = b.mesh.position;
+    p0.copy(pos);
+    b.v.y -= GRAVITY * dt;
+    pos.addScaledVector(b.v, dt);
+    b.age += dt;
+    if (!b.hit) {
+      for (const t of targets) {
+        if (t.dying || t.scale < 0.05) continue;
+        const c = t.group.position;
+        nrm.set(0, 0, 1).applyQuaternion(t.group.quaternion);
+        const d0 = tmpV.subVectors(p0, c).dot(nrm) - BALL_R;
+        const d1 = tmpV.subVectors(pos, c).dot(nrm) - BALL_R;
+        if (d0 >= 0 && d1 < 0) {
+          const k = d0 / (d0 - d1);
+          hitP.lerpVectors(p0, pos, k);
+          tmpV.subVectors(hitP, c);
+          tmpV.addScaledVector(nrm, -tmpV.dot(nrm));
+          const r = tmpV.length();
+          if (r < t.scale + BALL_R * 0.5) {
+            b.hit = true;
+            pos.copy(hitP).addScaledVector(nrm, BALL_R);
+            b.v.reflect(nrm).multiplyScalar(0.3);
+            onHit(t, Math.min(1, r / t.scale), hitP.clone(), b);
+            break;
+          }
+        }
+      }
+    }
+    if (pos.y < BALL_R) {
+      pos.y = BALL_R;
+      b.v.y = Math.abs(b.v.y) * 0.45; b.v.x *= 0.8; b.v.z *= 0.8;
+      if (!b.hit && !b.missed) { b.missed = true; onMiss(); }
+    }
+    if (b.age > 3 || pos.lengthSq() > 90 * 90) {
+      if (!b.hit && !b.missed) onMiss();
+      b.active = false; b.mesh.visible = false;
+    }
+  }
+}
+
+// ---------- 火花 ----------
+const PN = 500;
+const pPos = new Float32Array(PN * 3), pCol = new Float32Array(PN * 3), pVel = new Float32Array(PN * 3), pLife = new Float32Array(PN);
+for (let i = 0; i < PN; i++) pPos[i * 3 + 1] = -100;
+const pGeo = new THREE.BufferGeometry();
+pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+pGeo.setAttribute('color', new THREE.BufferAttribute(pCol, 3));
+const points = new THREE.Points(pGeo, new THREE.PointsMaterial({ size: 0.08, vertexColors: true }));
+points.frustumCulled = false;
+scene.add(points);
+let pHead = 0;
+const tmpC = new THREE.Color();
+function burst(p, colors, n, power = 3.5) {
+  for (let k = 0; k < n; k++) {
+    const i = pHead; pHead = (pHead + 1) % PN;
+    pPos[i * 3] = p.x; pPos[i * 3 + 1] = p.y; pPos[i * 3 + 2] = p.z;
+    tmpV.set(Math.random() * 2 - 1, Math.random() * 2 - 1, Math.random() * 2 - 1).normalize().multiplyScalar(power * (0.4 + Math.random() * 0.8));
+    pVel[i * 3] = tmpV.x; pVel[i * 3 + 1] = tmpV.y + 1.5; pVel[i * 3 + 2] = tmpV.z;
+    tmpC.setHex(colors[(Math.random() * colors.length) | 0]);
+    pCol[i * 3] = tmpC.r; pCol[i * 3 + 1] = tmpC.g; pCol[i * 3 + 2] = tmpC.b;
+    pLife[i] = 0.7 + Math.random() * 0.5;
+  }
+  pGeo.attributes.color.needsUpdate = true;
+}
+function updateParticles(dt) {
+  for (let i = 0; i < PN; i++) {
+    if (pLife[i] <= 0) continue;
+    pLife[i] -= dt;
+    pVel[i * 3 + 1] -= 9.8 * dt;
+    pPos[i * 3] += pVel[i * 3] * dt; pPos[i * 3 + 1] += pVel[i * 3 + 1] * dt; pPos[i * 3 + 2] += pVel[i * 3 + 2] * dt;
+    if (pLife[i] <= 0) pPos[i * 3 + 1] = -100;
+  }
+  pGeo.attributes.position.needsUpdate = true;
+}
+
+// ---------- 得点の文字 ----------
+const pops = [];
+for (let i = 0; i < 10; i++) {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 128;
+  const tex = new THREE.CanvasTexture(c);
+  const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, fog: false }));
+  sp.visible = false; sp.renderOrder = 10;
+  scene.add(sp);
+  pops.push({ sp, c, g: c.getContext('2d'), tex, life: 0, w: 1 });
+}
+let popHead = 0;
+function popup(text, pos, color) {
+  const p = pops[popHead]; popHead = (popHead + 1) % pops.length;
+  const g = p.g;
+  g.clearRect(0, 0, 256, 128);
+  g.font = `900 78px ${FONT}`; g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.lineWidth = 12; g.strokeStyle = 'rgba(0,0,0,.7)'; g.strokeText(text, 128, 64);
+  g.fillStyle = color; g.fillText(text, 128, 64);
+  p.tex.needsUpdate = true;
+  const h = headPose();
+  p.sp.position.copy(pos).addScaledVector(tmpV.subVectors(h.pos, pos).normalize(), 0.4);
+  p.w = Math.max(0.6, pos.distanceTo(h.pos) * 0.1);
+  p.sp.scale.set(p.w, p.w / 2, 1);
+  p.sp.material.opacity = 1;
+  p.sp.visible = true; p.life = 1.1;
+}
+function updatePops(dt) {
+  for (const p of pops) {
+    if (!p.sp.visible) continue;
+    p.life -= dt;
+    p.sp.position.y += dt * 0.08 * p.w * 8;
+    p.sp.material.opacity = Math.min(1, p.life / 0.4);
+    if (p.life <= 0) p.sp.visible = false;
+  }
+}
+
+// ---------- 得点板 ----------
+const boardCanvas = document.createElement('canvas'); boardCanvas.width = 1024; boardCanvas.height = 512;
+const bg = boardCanvas.getContext('2d');
+const boardTex = new THREE.CanvasTexture(boardCanvas);
+const board = new THREE.Mesh(new THREE.PlaneGeometry(3.6, 1.8), new THREE.MeshBasicMaterial({ map: boardTex, transparent: true, fog: false }));
+scene.add(board);
+
+// ---------- 手元の表示（銃の上・PCでは右上） ----------
+const hudCanvas = document.createElement('canvas'); hudCanvas.width = 256; hudCanvas.height = 320;
+const hg = hudCanvas.getContext('2d');
+const hudTex = new THREE.CanvasTexture(hudCanvas);
+const hudMat = new THREE.MeshBasicMaterial({ map: hudTex, transparent: true, fog: false });
+document.getElementById('hud').appendChild(hudCanvas);
+
+// ---------- ゲーム状態 ----------
+let state = 'title';      // title | playing | result
+let score = 0, combo = 0, timeLeft = GAME_TIME, elapsed = 0, spawnTimer = 0, resultTimer = 0;
+let lastScore = null, newRecord = false;
+let best = 0;
+try { best = Number(localStorage.getItem(BEST_KEY)) || 0; } catch (e) { /* 保存できない環境 */ }
+let startTarget = null;
+let lastTick = 0;
+
+function showTitle(yaw) {
+  state = 'title';
+  const fx = Math.sin(yaw), fz = -Math.cos(yaw);
+  board.position.set(fx * 8, 3.6, fz * 8);
+  board.lookAt(0, 3.6, 0);
+  startTarget = makeTarget('start', { theta: yaw, d: 5, baseY: 1.5, R: 0.6 });
+  drawBoard();
+}
+function startGame() {
+  state = 'playing';
+  score = 0; combo = 0; timeLeft = GAME_TIME; elapsed = 0; spawnTimer = 0.6; lastTick = 6;
+  newRecord = false;
+  if (startTarget && targets.includes(startTarget)) removeTarget(startTarget);
+  startTarget = null;
+  sfx.start();
+  drawBoard();
+}
+function endGame() {
+  state = 'result';
+  resultTimer = 2.5;
+  for (const t of targets) if (!t.dying) t.life = t.age + 0.8;
+  lastScore = score;
+  if (score > best) {
+    best = score; newRecord = true;
+    try { localStorage.setItem(BEST_KEY, String(best)); } catch (e) { /* 保存できない環境 */ }
+  }
+  sfx.end();
+  drawBoard();
+}
+
+function spawnTarget() {
+  const h = headPose();
+  const first = targets.length === 0 && elapsed < 1;
+  let theta = 0;
+  for (let tries = 0; tries < 20; tries++) {
+    theta = first ? h.yaw + (Math.random() - 0.5) : Math.random() * Math.PI * 2;
+    if (targets.every(t => Math.abs(Math.atan2(Math.sin(theta - t.theta), Math.cos(theta - t.theta))) > 0.35)) break;
+  }
+  const r = Math.random();
+  const kind = elapsed > 8 && r < 0.12 ? 'gold' : elapsed > 5 && r < 0.2 ? 'time' : 'normal';
+  const d = 6 + Math.random() * 6 + Math.min(4, elapsed / 15);
+  const opt = { theta, d, baseY: 1.0 + Math.random() * 2.6, R: 0.25 + d * 0.04 };
+  const k = Math.min(1, elapsed / GAME_TIME);
+  opt.life = 9 - 3 * k;
+  if (elapsed > 10 && Math.random() < 0.5) {
+    opt.omega = (Math.random() < 0.5 ? -1 : 1) * (0.12 + Math.random() * 0.2) * (8 / d);
+    if (Math.random() < 0.5) { opt.bobA = 0.3 + Math.random() * 0.4; opt.bobF = 1 + Math.random() * 1.5; }
+  }
+  if (kind === 'gold') {
+    opt.R = 0.2 + d * 0.02; opt.life = 5;
+    opt.omega = (Math.random() < 0.5 ? -1 : 1) * 0.5 * (8 / d);
+    opt.bobA = 0.5; opt.bobF = 2.5;
+  }
+  if (kind === 'time') opt.life = 6;
+  const t = makeTarget(kind, opt);
+  sfx.ping(t.group.position, kind === 'gold' ? 1320 : kind === 'time' ? 660 : 880);
+}
+
+function onHit(t, ratio, point, ball) {
+  burst(point, KINDS[t.kind].burst, t.kind === 'gold' ? 60 : 32);
+  removeTarget(t);
+  haptic(ball.owner, 0.8, 60);
+  if (t.kind === 'start') { startGame(); return; }
+  if (state !== 'playing') return;
+  let base = ratio < 0.2 ? 50 : ratio < 0.4 ? 30 : ratio < 0.6 ? 20 : ratio < 0.8 ? 10 : 5;
+  if (t.kind === 'gold') base *= 3;
+  combo++;
+  const mult = 1 + Math.min(3, Math.floor(combo / 5)) * 0.5;
+  const pts = Math.round(base * mult);
+  score += pts;
+  sfx.hit(base);
+  const col = base >= 100 ? '#ffb000' : base >= 50 ? '#ffe14d' : base >= 30 ? '#ff8a4d' : '#ffffff';
+  popup(`+${pts}`, point, col);
+  if (t.kind === 'time') {
+    timeLeft += 3; sfx.bonus();
+    popup('+3秒', point.clone().add(new THREE.Vector3(0, 0.6, 0)), '#9fe0ff');
+  }
+}
+function onMiss() { if (state === 'playing') combo = 0; }
+
+function updateGame(dt) {
+  if (state === 'playing') {
+    elapsed += dt;
+    timeLeft -= dt;
+    if (timeLeft <= 5 && Math.ceil(timeLeft) < lastTick && timeLeft > 0) { lastTick = Math.ceil(timeLeft); sfx.tick(); }
+    if (timeLeft > 5) lastTick = 6;
+    const maxT = 3 + Math.min(3, Math.floor(elapsed / 15));
+    spawnTimer -= dt;
+    if (spawnTimer <= 0 && targets.length < maxT) { spawnTarget(); spawnTimer = 0.45; }
+    if (timeLeft <= 0) { timeLeft = 0; endGame(); }
+  } else if (state === 'result') {
+    resultTimer -= dt;
+    if (resultTimer <= 0) showTitle(headPose().yaw);
+  }
+}
+
+// ---------- 描画（板と手元） ----------
+function drawBoard() {
+  const g = bg;
+  g.clearRect(0, 0, 1024, 512);
+  roundRect(g, 8, 8, 1008, 496, 40);
+  g.fillStyle = 'rgba(20,32,52,.88)'; g.fill();
+  g.lineWidth = 8; g.strokeStyle = '#ffd23f'; g.stroke();
+  g.textAlign = 'center'; g.textBaseline = 'middle'; g.fillStyle = '#fff';
+  if (state === 'playing') {
+    g.fillStyle = '#9fc4e8'; g.font = `bold 52px ${FONT}`;
+    g.fillText('得点', 300, 100); g.fillText('残り', 760, 100);
+    g.fillStyle = '#fff'; g.font = `900 170px ${FONT}`;
+    g.fillText(String(score), 300, 270);
+    g.fillStyle = timeLeft <= 10 ? '#ff6b5b' : '#fff';
+    g.fillText(String(Math.ceil(timeLeft)), 760, 270);
+    g.fillStyle = '#ffd23f'; g.font = `bold 56px ${FONT}`;
+    if (combo >= 2) g.fillText(`${combo} コンボ`, 512, 430);
+  } else if (lastScore !== null) {
+    g.font = `bold 56px ${FONT}`; g.fillStyle = '#9fc4e8'; g.fillText('結果', 512, 80);
+    g.fillStyle = '#fff'; g.font = `900 160px ${FONT}`; g.fillText(`${lastScore} 点`, 512, 210);
+    g.font = `bold 50px ${FONT}`;
+    g.fillStyle = newRecord ? '#ffd23f' : '#cfe0f0';
+    g.fillText(newRecord ? '新記録！' : `最高 ${best} 点`, 512, 340);
+    g.fillStyle = '#fff'; g.font = `bold 44px ${FONT}`;
+    g.fillText(state === 'title' ? 'STARTの的を撃つともう一度' : '', 512, 440);
+  } else {
+    g.font = `900 120px ${FONT}`; g.fillText('まとあて360', 512, 130);
+    g.font = `bold 48px ${FONT}`; g.fillStyle = '#cfe0f0';
+    g.fillText('まわり360°から的が出てきます', 512, 270);
+    g.fillStyle = '#fff'; g.fillText('下のSTARTの的を撃ってスタート', 512, 350);
+    g.fillStyle = '#ffd23f'; g.font = `bold 42px ${FONT}`;
+    g.fillText(best ? `最高 ${best} 点` : '', 512, 440);
+  }
+  boardTex.needsUpdate = true;
+}
+
+function drawHud(h) {
+  const g = hg;
+  g.clearRect(0, 0, 256, 320);
+  roundRect(g, 4, 4, 248, 312, 26);
+  g.fillStyle = 'rgba(15,25,42,.9)'; g.fill();
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  if (state === 'playing') {
+    g.fillStyle = timeLeft <= 10 ? '#ff6b5b' : '#fff';
+    g.font = `900 64px ${FONT}`; g.fillText(String(Math.ceil(timeLeft)), 70, 52);
+    g.fillStyle = '#ffd23f'; g.font = `900 46px ${FONT}`; g.fillText(String(score), 176, 52);
+    g.font = `bold 20px ${FONT}`; g.fillStyle = '#9fc4e8';
+    g.fillText('残り秒', 70, 96); g.fillText(combo >= 2 ? `${combo}コンボ` : '得点', 176, 96);
+  } else {
+    g.fillStyle = '#fff'; g.font = `bold 30px ${FONT}`;
+    g.fillText(state === 'result' ? '終了！' : 'STARTを撃とう', 128, 50);
+    g.fillStyle = '#ffd23f'; g.font = `bold 24px ${FONT}`;
+    g.fillText(`最高 ${best}`, 128, 92);
+  }
+  // レーダー（上が顔の向き）
+  const cx = 128, cy = 210, R = 92;
+  g.beginPath(); g.arc(cx, cy, R, 0, Math.PI * 2); g.fillStyle = 'rgba(60,110,80,.55)'; g.fill();
+  g.lineWidth = 2; g.strokeStyle = 'rgba(255,255,255,.35)'; g.stroke();
+  g.beginPath(); g.arc(cx, cy, R / 2, 0, Math.PI * 2); g.stroke();
+  g.beginPath(); g.moveTo(cx, cy); g.lineTo(cx - R * Math.sin(0.6), cy - R * Math.cos(0.6));
+  g.moveTo(cx, cy); g.lineTo(cx + R * Math.sin(0.6), cy - R * Math.cos(0.6));
+  g.strokeStyle = 'rgba(255,255,255,.5)'; g.stroke();
+  for (const t of targets) {
+    if (t.dying) continue;
+    const p = t.group.position;
+    const rel = Math.atan2(p.x, -p.z) - h.yaw;
+    const rr = Math.min(1, Math.hypot(p.x, p.z) / 17) * R;
+    const x = cx + Math.sin(rel) * rr, y = cy - Math.cos(rel) * rr;
+    g.beginPath(); g.arc(x, y, t.kind === 'gold' ? 8 : 10, 0, Math.PI * 2);
+    g.fillStyle = t.kind === 'gold' ? '#ffb000' : t.kind === 'time' ? '#4aa8ff' : t.kind === 'start' ? '#3aa655' : '#ff4b3a';
+    g.fill(); g.lineWidth = 2; g.strokeStyle = '#fff'; g.stroke();
+  }
+  g.beginPath(); g.arc(cx, cy, 5, 0, Math.PI * 2); g.fillStyle = '#fff'; g.fill();
+  hudTex.needsUpdate = true;
+}
+
+// ---------- コントローラー ----------
+const gunMats = {
+  dark: new THREE.MeshLambertMaterial({ color: 0x2c3440 }),
+  metal: new THREE.MeshLambertMaterial({ color: 0x8b97a6 }),
+  tip: new THREE.MeshLambertMaterial({ color: 0xff8a1f, emissive: 0x552200 }),
+};
+const MUZZLE = new THREE.Vector3(0, 0.008, -0.2);
+function makeGun() {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.BoxGeometry(0.036, 0.04, 0.12), gunMats.dark); body.position.set(0, 0, -0.03);
+  const barrel = new THREE.Mesh(new THREE.CylinderGeometry(0.012, 0.014, 0.11, 12), gunMats.metal);
+  barrel.rotation.x = Math.PI / 2; barrel.position.set(0, 0.008, -0.135);
+  const tip = new THREE.Mesh(new THREE.CylinderGeometry(0.016, 0.016, 0.015, 12), gunMats.tip);
+  tip.rotation.x = Math.PI / 2; tip.position.set(0, 0.008, -0.19);
+  const grip = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.09, 0.04), gunMats.dark);
+  grip.position.set(0, -0.05, 0.005); grip.rotation.x = -0.3;
+  const hud = new THREE.Mesh(new THREE.PlaneGeometry(0.08, 0.1), hudMat);
+  hud.position.set(0, 0.07, 0.04); hud.rotation.x = -Math.PI / 3;
+  g.add(body, barrel, tip, grip, hud);
+  return g;
+}
+function makeArc() {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(30 * 3), 3));
+  const line = new THREE.Line(geo, new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.35, depthWrite: false }));
+  line.frustumCulled = false; line.visible = false;
+  scene.add(line);
+  return line;
+}
+function setArc(line, origin, vel) {
+  const a = line.geometry.attributes.position;
+  const n = a.count;
+  let last = 0;
+  for (let i = 0; i < n; i++) {
+    const t = (i / (n - 1)) * 0.9;
+    const x = origin.x + vel.x * t, y = origin.y + vel.y * t - 0.5 * GRAVITY * t * t, z = origin.z + vel.z * t;
+    if (y < 0 && i > 0) { a.setXYZ(i, a.getX(last), a.getY(last), a.getZ(last)); continue; }
+    a.setXYZ(i, x, y, z); last = i;
+  }
+  a.needsUpdate = true;
+  line.visible = true;
+}
+
+const controllers = [];
+for (let i = 0; i < 2; i++) {
+  const c = renderer.xr.getController(i);
+  c.userData = { src: null, cool: 0, arc: makeArc() };
+  c.add(makeGun());
+  c.visible = false;
+  c.addEventListener('connected', e => { c.userData.src = e.data; c.visible = true; });
+  c.addEventListener('disconnected', () => { c.userData.src = null; c.visible = false; c.userData.arc.visible = false; });
+  c.addEventListener('selectstart', () => fireFrom(c));
+  scene.add(c);
+  controllers.push(c);
+}
+function muzzleOf(c, outPos, outVel) {
+  c.updateMatrixWorld(true);
+  outPos.copy(MUZZLE).applyMatrix4(c.matrixWorld);
+  c.getWorldQuaternion(tmpQ);
+  outVel.set(0, 0, -1).applyQuaternion(tmpQ).multiplyScalar(BALL_SPEED);
+}
+function fireFrom(c) {
+  initAudio();
+  if (c.userData.cool > 0) return;
+  c.userData.cool = 0.12;
+  const pos = new THREE.Vector3(), vel = new THREE.Vector3();
+  muzzleOf(c, pos, vel);
+  spawnBall(pos, vel, c.userData.src);
+  haptic(c.userData.src, 0.35, 25);
+  sfx.fire();
+}
+
+// ---------- PC操作 ----------
+let yaw = 0, pitch = 0, drag = null, mouseIn = false;
+const mouse = new THREE.Vector2();
+const raycaster = new THREE.Raycaster();
+const deskArc = makeArc();
+function applyDeskCam() { camera.position.set(0, 1.6, 0); camera.rotation.set(pitch, yaw, 0, 'YXZ'); }
+applyDeskCam();
+const cvs = renderer.domElement;
+function setMouse(e) { mouse.set((e.clientX / innerWidth) * 2 - 1, -(e.clientY / innerHeight) * 2 + 1); mouseIn = true; }
+cvs.addEventListener('pointerdown', e => {
+  initAudio(); setMouse(e);
+  drag = { x: e.clientX, y: e.clientY, yaw, pitch, moved: 0 };
+  cvs.setPointerCapture(e.pointerId);
+});
+cvs.addEventListener('pointermove', e => {
+  setMouse(e);
+  if (!drag) return;
+  const dx = e.clientX - drag.x, dy = e.clientY - drag.y;
+  drag.moved = Math.max(drag.moved, Math.hypot(dx, dy));
+  if (drag.moved > 6) {
+    yaw = drag.yaw + dx * 0.005;
+    pitch = Math.max(-1.3, Math.min(1.3, drag.pitch + dy * 0.005));
+    applyDeskCam();
+  }
+});
+cvs.addEventListener('pointerup', e => {
+  if (drag && drag.moved <= 6) fireDesk();
+  drag = null;
+});
+cvs.addEventListener('pointerleave', () => { if (!drag) mouseIn = false; });
+function deskMuzzle(outPos, outVel) {
+  camera.updateMatrixWorld();
+  raycaster.setFromCamera(mouse, camera);
+  outPos.copy(camera.position).add(new THREE.Vector3(0, -0.15, 0)).addScaledVector(raycaster.ray.direction, 0.3);
+  outVel.copy(raycaster.ray.direction).multiplyScalar(BALL_SPEED);
+}
+let deskCool = 0;
+function fireDesk() {
+  if (renderer.xr.isPresenting || deskCool > 0) return;
+  deskCool = 0.12;
+  const pos = new THREE.Vector3(), vel = new THREE.Vector3();
+  deskMuzzle(pos, vel);
+  spawnBall(pos, vel, null);
+  sfx.fire();
+}
+addEventListener('resize', () => {
+  if (renderer.xr.isPresenting) return;
+  camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---------- VRボタン ----------
+const vrBtn = document.getElementById('vrBtn'), vrNote = document.getElementById('vrNote');
+let xrSession = null;
+async function checkXR() {
+  if (!navigator.xr) { vrNote.textContent = 'このブラウザはVR非対応です（PCではマウスで遊べます）'; return; }
+  try {
+    const ok = await navigator.xr.isSessionSupported('immersive-vr');
+    if (ok) { vrBtn.hidden = false; vrNote.textContent = 'ボタンを押すとVRで始まります'; }
+    else vrNote.textContent = 'VRヘッドセットが見つかりません（PCではマウスで遊べます）';
+  } catch (e) { vrNote.textContent = 'VRの確認に失敗しました'; }
+}
+if (!window.isSecureContext) vrNote.textContent = 'VRには https で開く必要があります';
+else checkXR();
+vrBtn.addEventListener('click', async () => {
+  initAudio();
+  if (xrSession) { xrSession.end(); return; }
+  try {
+    const session = await navigator.xr.requestSession('immersive-vr', { optionalFeatures: ['local-floor', 'hand-tracking'] });
+    xrSession = session;
+    session.addEventListener('end', () => { xrSession = null; vrBtn.textContent = 'VRで遊ぶ'; applyDeskCam(); });
+    await renderer.xr.setSession(session);
+    vrBtn.textContent = 'VRをやめる';
+  } catch (e) {
+    vrNote.textContent = 'VRを開始できませんでした：' + (e && e.message ? e.message : e);
+  }
+});
+
+// ---------- ループ ----------
+const clock = new THREE.Clock();
+let hudTimer = 0, boardTimer = 0;
+showTitle(0);
+const arcPos = new THREE.Vector3(), arcVel = new THREE.Vector3();
+renderer.setAnimationLoop(() => {
+  const raw = clock.getDelta();
+  const dt = Math.min(raw, 0.05);          // 動きの計算用（飛びすぎ防止）
+  const gameDt = Math.min(raw, 0.5);       // 残り時間は実時間で減らす
+  const vr = renderer.xr.isPresenting;
+  deskCool -= dt;
+  for (const c of controllers) {
+    c.userData.cool -= dt;
+    if (vr && c.userData.src) { muzzleOf(c, arcPos, arcVel); setArc(c.userData.arc, arcPos, arcVel); }
+    else c.userData.arc.visible = false;
+  }
+  if (!vr && mouseIn && !drag) { deskMuzzle(arcPos, arcVel); setArc(deskArc, arcPos, arcVel); }
+  else deskArc.visible = false;
+  document.getElementById('hud').style.display = vr ? 'none' : '';
+
+  updateGame(gameDt);
+  updateTargets(dt);
+  updateBalls(dt);
+  updateParticles(dt);
+  updatePops(dt);
+
+  const h = headPose();
+  updateListener(h);
+  hudTimer -= dt; boardTimer -= dt;
+  if (hudTimer <= 0) { hudTimer = 1 / 15; drawHud(h); }
+  if (state === 'playing' && boardTimer <= 0) { boardTimer = 0.1; drawBoard(); }
+
+  renderer.render(scene, camera);
+});
+
+// 確認用
+window.__game = { get state() { return state; }, get score() { return score; }, get targets() { return targets.length; }, startGame, endGame };
+</script>
+</body>
+</html>
